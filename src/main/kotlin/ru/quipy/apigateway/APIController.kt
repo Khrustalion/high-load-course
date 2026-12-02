@@ -17,12 +17,28 @@ class APIController(
     private val orderPayer: OrderPayer,
     paymentAccounts: List<PaymentExternalSystemAdapter>,
 ) {
+    companion object {
+        private const val MAX_ADMISSION_WAIT_SECONDS = 24L
+        private const val NANOS_PER_SECOND = 1_000_000_000L
+    }
+
     private val accountAverageProcessingTimeMs = paymentAccounts
         .sumOf { it.averageProcessingTime().toMillis() }
         .coerceAtLeast(1)
+    private val accountThroughputPerSecond = paymentAccounts.minOf { account ->
+        minOf(
+            account.throughputPerSec(),
+            account.parallelRequests() * 1_000L /
+                account.averageProcessingTime().toMillis().coerceAtLeast(1),
+        )
+    }.coerceAtLeast(1)
     private val paymentAdmission = PacedRateLimiter(
-        interval = Duration.ofMillis(91),
-        maxWaitingRequests = 288,
+        interval = Duration.ofNanos(
+            (NANOS_PER_SECOND + accountThroughputPerSecond - 1) / accountThroughputPerSecond,
+        ),
+        maxWaitingRequests = (accountThroughputPerSecond * MAX_ADMISSION_WAIT_SECONDS)
+            .coerceAtMost(Int.MAX_VALUE.toLong())
+            .toInt(),
     )
 
     @PreDestroy
@@ -74,10 +90,8 @@ class APIController(
         val order = orderRepository.findById(orderId)
             ?: throw IllegalArgumentException("No such order $orderId")
 
-        val remainingTimeMs = (deadline - System.currentTimeMillis()).coerceAtLeast(0)
-        val averageProcessingTimeMs = (remainingTimeMs - accountAverageProcessingTimeMs).coerceAtLeast(0)
-        val admissionWaitMs = (remainingTimeMs - averageProcessingTimeMs)
-            .coerceIn(0, 24_000)
+        val admissionWaitMs = (deadline - System.currentTimeMillis() - accountAverageProcessingTimeMs)
+            .coerceIn(0, MAX_ADMISSION_WAIT_SECONDS * 1_000)
         return paymentAdmission.acquire(Duration.ofMillis(admissionWaitMs)).thenApplyAsync { admitted ->
             if (admitted != PacedRateLimiter.AdmissionResult.ADMITTED) {
                 return@thenApplyAsync retryPayment()
