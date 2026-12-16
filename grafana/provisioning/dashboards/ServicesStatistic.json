@@ -2241,28 +2241,16 @@
               },
               "editorMode": "code",
               "exemplar": true,
-              "expr": "max by (job, name) (executor_queued_tasks{name=\"payment-submission-executor\"})",
+              "expr": "max by (job, name) (executor_queued_tasks{job=\"online-store-job\",name=~\"payment-(submission|shared)-executor\"})",
               "interval": "",
-              "legendFormat": "{{job}} queued",
+              "legendFormat": "{{job}} queued {{name}}",
               "range": true,
               "refId": "A"
-            },
-            {
-              "datasource": {
-                "type": "prometheus",
-                "uid": "PBFA97CFB590B2093"
-              },
-              "editorMode": "code",
-              "exemplar": true,
-              "expr": "max by (job, name) (executor_queued_tasks{name=\"payment-submission-executor\"} + executor_queue_remaining_tasks{name=\"payment-submission-executor\"})",
-              "interval": "",
-              "legendFormat": "{{job}} capacity",
-              "range": true,
-              "refId": "B"
             }
           ],
-          "title": "Payment queue size / capacity",
-          "type": "timeseries"
+          "title": "Payment executor queue size",
+          "type": "timeseries",
+          "description": "HW-08 uses a bounded submission queue; async uses a shared FIFO executor and limits admitted payments with slots. Shared queue is unbounded; compare queue size together with slots and HTTP in flight."
         },
         {
           "datasource": {
@@ -2549,16 +2537,16 @@
               },
               "editorMode": "code",
               "exemplar": true,
-              "expr": "rate(executor_seconds_sum{name=\"payment-submission-executor\"}[1m]) / rate(executor_seconds_count{name=\"payment-submission-executor\"}[1m])",
+              "expr": "rate(executor_seconds_sum{job=\"online-store-job\",name=~\"payment-(submission|shared)-executor\"}[1m]) / rate(executor_seconds_count{job=\"online-store-job\",name=~\"payment-(submission|shared)-executor\"}[1m])",
               "interval": "",
-              "legendFormat": "{{job}}",
+              "legendFormat": "{{name}} mean",
               "range": true,
               "refId": "A"
             }
           ],
           "title": "Payment task execution time",
           "type": "timeseries",
-          "description": "Mean time a payment task occupies an executor thread over one minute, including rate limiter wait. Excludes time in the executor queue."
+          "description": "Time occupying an executor thread per runnable. HW-08 submission tasks include blocking HTTP waits; async shared tasks cover coroutine segments. These execution durations have different semantics."
         }
       ],
       "title": "Executors info",
@@ -3725,6 +3713,222 @@
       ],
       "title": "Payment retries and latency",
       "type": "row"
+    },
+    {
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 8
+      },
+      "id": 111,
+      "panels": [],
+      "title": "Async HTTP and HTTP/2 effectiveness",
+      "type": "row"
+    },
+    {
+      "id": 112,
+      "type": "timeseries",
+      "title": "Throughput along the payment path",
+      "description": "Compare identical load windows: shop payment statuses and provider submissions are attempts; client SUCCESS and timeout are test outcomes. Income has a different denominator. Baseline to async also changes coroutine scheduling and deadline handling.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "PBFA97CFB590B2093"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 9
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "expr": "sum by (status) (rate(http_server_requests_seconds_count{job=\"online-store-job\",method=\"POST\",uri=\"/orders/{orderId}/payment\"}[$__rate_interval]))",
+          "legendFormat": "Shop payment HTTP {{status}}",
+          "range": true,
+          "instant": false,
+          "refId": "B"
+        },
+        {
+          "expr": "sum by (accountName) (rate(external_sys_submit_total{job=\"bombardier-docker-network-job\",service=~\"$service\"}[$__rate_interval]))",
+          "legendFormat": "Provider submissions: {{accountName}}",
+          "range": true,
+          "instant": false,
+          "refId": "C"
+        },
+        {
+          "expr": "sum by (outcome, failReason) (rate(payment_finished_total{job=\"bombardier-docker-network-job\",service=~\"$service\"}[$__rate_interval]))",
+          "legendFormat": "Test {{outcome}} {{failReason}}",
+          "range": true,
+          "instant": false,
+          "refId": "D"
+        }
+      ]
+    },
+    {
+      "id": 113,
+      "type": "timeseries",
+      "title": "Negotiated provider HTTP protocol",
+      "description": "Response protocol reported by the shop HTTP client; no series exists before this metric was added. Protocol alone does not establish a performance improvement.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "PBFA97CFB590B2093"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 9
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "reqps",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "expr": "sum by (account, protocol) (rate(payment_http_responses_total{job=\"online-store-job\"}[$__rate_interval]))",
+          "legendFormat": "Shop received {{protocol}} {{account}}",
+          "range": true,
+          "instant": false,
+          "refId": "B"
+        }
+      ]
+    },
+    {
+      "id": 114,
+      "type": "timeseries",
+      "title": "Executor queue, HTTP in flight and payment slots",
+      "description": "Async can keep HTTP requests in flight without occupying executor workers. Read together with active workers and throughput. At the end, queue, inflight and payment slots should drain to zero; historical baseline has no inflight/slots instrumentation.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "PBFA97CFB590B2093"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 17
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "expr": "executor_queued_tasks{job=\"online-store-job\",name=~\"payment-(submission|shared)-executor\"}",
+          "legendFormat": "Submission executor {{name}}",
+          "range": true,
+          "instant": false,
+          "refId": "B"
+        },
+        {
+          "expr": "payment_http_inflight{job=\"online-store-job\"}",
+          "legendFormat": "HTTP in flight {{account}}",
+          "range": true,
+          "instant": false,
+          "refId": "H"
+        },
+        {
+          "expr": "payment_slots_used{job=\"online-store-job\"}",
+          "legendFormat": "Admitted payment slots",
+          "range": true,
+          "instant": false,
+          "refId": "I"
+        }
+      ]
+    },
+    {
+      "id": 116,
+      "type": "timeseries",
+      "title": "Payment executor threads: allocated and active",
+      "description": "Compare worker use alongside HTTP inflight and completed test throughput. The async shared executor uses 2\u20134 workers; baseline submission executor uses account-based sizing. Low active workers alone does not establish a performance improvement.",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "PBFA97CFB590B2093"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 17
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "list",
+          "placement": "bottom",
+          "showLegend": true
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "expr": "executor_pool_size_threads{job=\"online-store-job\",name=~\"payment-(submission|shared)-executor\"}",
+          "legendFormat": "Allocated payment workers {{name}}",
+          "range": true,
+          "instant": false,
+          "refId": "A"
+        },
+        {
+          "expr": "executor_active_threads{job=\"online-store-job\",name=~\"payment-(submission|shared)-executor\"}",
+          "legendFormat": "Active payment workers {{name}}",
+          "range": true,
+          "instant": false,
+          "refId": "B"
+        }
+      ]
     }
   ],
   "preload": false,
