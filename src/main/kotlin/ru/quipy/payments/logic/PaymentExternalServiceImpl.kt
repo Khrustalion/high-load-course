@@ -111,7 +111,6 @@ class PaymentExternalSystemAdapterImpl(
             val timer = Timer.start()
             val call = client.sendAsync(request, HttpResponse.BodyHandlers.ofString())
             if (attempt > 1) httpRetries.increment()
-            // Таймаут ставим на копию, чтобы можно было отменить исходный HTTP-вызов.
             call.copy()
                 .orTimeout(attemptTimeout.toMillis(), TimeUnit.MILLISECONDS)
                 .whenComplete { _, error ->
