@@ -22,7 +22,6 @@ import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CompletionException
 import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.TimeoutException
 
 
 // Advice: always treat time as a Duration
@@ -109,25 +108,21 @@ class PaymentExternalSystemAdapterImpl(
                 .build()
 
             val timer = Timer.start()
-            val call = client.sendAsync(request, HttpResponse.BodyHandlers.ofString())
             if (attempt > 1) httpRetries.increment()
-            call.copy()
-                .orTimeout(attemptTimeout.toMillis(), TimeUnit.MILLISECONDS)
-                .whenComplete { _, error ->
-                    if (error is TimeoutException) call.cancel(true)
-                    inFlightRequests.release()
-                }
+
+            client.sendAsync(request, HttpResponse.BodyHandlers.ofString())
+                .whenComplete { _, _ -> inFlightRequests.release() }
                 .thenApply(::parseResponse)
                 .whenComplete { _, _ -> timer.stop(httpDuration) }
         } catch (e: Exception) {
             if (slotAcquired) inFlightRequests.release()
             if (e is InterruptedException) Thread.currentThread().interrupt()
-            CompletableFuture.failedFuture<ExternalSysResponse>(e)
+            CompletableFuture.failedFuture(e)
         }
 
         result.handleAsync({ body, failure ->
             val error = (failure as? CompletionException)?.cause ?: failure
-            val httpTimeout = submissionLogged && (error is HttpTimeoutException || error is TimeoutException)
+            val httpTimeout = submissionLogged && error is HttpTimeoutException
             val reason = if (httpTimeout || error is SocketTimeoutException) {
                 "Request timeout."
             } else {
@@ -162,10 +157,11 @@ class PaymentExternalSystemAdapterImpl(
     }
 
     private fun parseResponse(response: HttpResponse<String>): ExternalSysResponse {
-        logger.debug("[{}] Payment response: {} via {}", accountName, response.statusCode(), response.version())
-        if (response.statusCode() == 408) throw HttpTimeoutException("Payment provider returned HTTP 408")
-        if (response.statusCode() == 429) throw RateLimitException()
-        if (response.statusCode() !in 200..299) throw IOException("Payment provider returned HTTP ${response.statusCode()}")
+        val status = response.statusCode()
+        logger.debug("[{}] Payment response: {} via {}", accountName, status, response.version())
+        if (status == 408) throw HttpTimeoutException("Payment provider returned HTTP 408")
+        if (status == 429) throw RateLimitException()
+        if (status !in 200..299) throw IOException("Payment provider returned HTTP $status")
         return mapper.readValue(response.body(), ExternalSysResponse::class.java)
     }
 
