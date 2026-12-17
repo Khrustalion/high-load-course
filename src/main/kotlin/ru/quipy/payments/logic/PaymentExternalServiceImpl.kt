@@ -4,15 +4,17 @@ import com.fasterxml.jackson.databind.ObjectMapper
 import com.fasterxml.jackson.module.kotlin.registerKotlinModule
 import io.micrometer.core.instrument.MeterRegistry
 import io.micrometer.core.instrument.Timer
-import okhttp3.OkHttpClient
-import okhttp3.Request
-import okhttp3.RequestBody
 import org.slf4j.LoggerFactory
 import ru.quipy.common.utils.SlidingWindowRateLimiter
 import ru.quipy.core.EventSourcingService
 import ru.quipy.payments.api.PaymentAggregate
-import java.io.InterruptedIOException
+import java.io.IOException
 import java.net.SocketTimeoutException
+import java.net.URI
+import java.net.http.HttpClient
+import java.net.http.HttpRequest
+import java.net.http.HttpResponse
+import java.net.http.HttpTimeoutException
 import java.time.Duration
 import java.util.*
 import java.util.concurrent.Semaphore
@@ -26,6 +28,7 @@ class PaymentExternalSystemAdapterImpl(
     private val paymentProviderHostPort: String,
     private val token: String,
     meterRegistry: MeterRegistry,
+    private val client: HttpClient,
 ) : PaymentExternalSystemAdapter {
 
     companion object {
@@ -36,7 +39,6 @@ class PaymentExternalSystemAdapterImpl(
 
         val logger = LoggerFactory.getLogger(PaymentExternalSystemAdapter::class.java)
 
-        val emptyBody = RequestBody.create(null, ByteArray(0))
         val mapper = ObjectMapper().registerKotlinModule()
     }
 
@@ -59,10 +61,6 @@ class PaymentExternalSystemAdapterImpl(
         .publishPercentiles(0.5, 0.7, 0.8, 0.85, 0.9, 0.99)
         .register(meterRegistry)
     private val inFlightRequests = Semaphore(parallelRequests, true)
-    private val client = OkHttpClient.Builder()
-        .retryOnConnectionFailure(false)
-        .readTimeout(accountAttemptTimeoutMs, TimeUnit.MILLISECONDS)
-        .build()
 
     override fun performPaymentAsync(paymentId: UUID, amount: Int, paymentStartedAt: Long, deadline: Long) {
         repeat(MAX_PAYMENT_ATTEMPTS) { attempt ->
@@ -108,31 +106,18 @@ class PaymentExternalSystemAdapterImpl(
             if (remainingMs <= 0) {
                 throw SocketTimeoutException("Payment deadline exceeded")
             }
-            val attemptTimeoutMs = minOf(accountAttemptTimeoutMs, remainingMs)
-            val request = Request.Builder().run {
-                url("http://$paymentProviderHostPort/external/process?serviceName=$serviceName&token=$token&accountName=$accountName&transactionId=$transactionId&paymentId=$paymentId&amount=$amount&timeout=${Duration.ofMillis(attemptTimeoutMs)}")
-                post(emptyBody)
-            }.build()
+            val attemptTimeout = Duration.ofMillis(minOf(accountAttemptTimeoutMs, remainingMs))
+            val request = HttpRequest.newBuilder()
+                .uri(URI.create("http://$paymentProviderHostPort/external/process?serviceName=$serviceName&token=$token&accountName=$accountName&transactionId=$transactionId&paymentId=$paymentId&amount=$amount&timeout=$attemptTimeout"))
+                .version(HttpClient.Version.HTTP_1_1)
+                .timeout(attemptTimeout)
+                .POST(HttpRequest.BodyPublishers.noBody())
+                .build()
 
-            val call = client.newCall(request)
-            call.timeout().timeout(attemptTimeoutMs, TimeUnit.MILLISECONDS)
             if (isRetry) httpRetries.increment()
             httpInProgress = true
-            val (successful, body) = httpDuration.recordCallable {
-                call.execute().use { response ->
-                    if (response.code == 408) {
-                        throw SocketTimeoutException("Payment provider returned HTTP 408")
-                    }
-                    val body = try {
-                        mapper.readValue(response.body?.string(), ExternalSysResponse::class.java)
-                    } catch (e: InterruptedIOException) {
-                        throw e
-                    } catch (e: Exception) {
-                        logger.error("[$accountName] [ERROR] Payment processed for txId: $transactionId, payment: $paymentId, result code: ${response.code}, reason: ${response.body?.string()}")
-                        ExternalSysResponse(transactionId.toString(), paymentId.toString(),false, e.message)
-                    }
-                    response.isSuccessful to body
-                }
+            val body = httpDuration.recordCallable {
+                parseResponse(client.send(request, HttpResponse.BodyHandlers.ofString()))
             } ?: return false
             httpInProgress = false
 
@@ -143,7 +128,7 @@ class PaymentExternalSystemAdapterImpl(
             paymentESService.update(paymentId) {
                 it.logProcessing(body.result, now(), transactionId, reason = body.message)
             }
-            return successful && !body.result && body.message == TEMPORARY_ERROR_MESSAGE
+            return !body.result && body.message == TEMPORARY_ERROR_MESSAGE
         } catch (e: Exception) {
             interrupted = e is InterruptedException || Thread.currentThread().isInterrupted
             if (!submissionLogged) {
@@ -152,7 +137,7 @@ class PaymentExternalSystemAdapterImpl(
                 }
             }
             when (e) {
-                is InterruptedIOException -> {
+                is SocketTimeoutException, is HttpTimeoutException -> {
                     logger.error("[$accountName] Payment timeout for txId: $transactionId, payment: $paymentId", e)
                     paymentESService.update(paymentId) {
                         it.logProcessing(false, now(), transactionId, reason = "Request timeout.")
@@ -167,11 +152,17 @@ class PaymentExternalSystemAdapterImpl(
                     }
                 }
             }
-            return httpInProgress && e is InterruptedIOException && !interrupted
+            return httpInProgress && e is HttpTimeoutException && !interrupted
         } finally {
             if (slotAcquired) inFlightRequests.release()
             if (interrupted) Thread.currentThread().interrupt()
         }
+    }
+
+    private fun parseResponse(response: HttpResponse<String>): ExternalSysResponse {
+        if (response.statusCode() == 408) throw HttpTimeoutException("Payment provider returned HTTP 408")
+        if (response.statusCode() !in 200..299) throw IOException("Payment provider returned HTTP ${response.statusCode()}")
+        return mapper.readValue(response.body(), ExternalSysResponse::class.java)
     }
 
     override fun price() = properties.price
