@@ -21,6 +21,7 @@ import java.util.concurrent.TimeUnit
 class OrderPayer {
 
     companion object {
+        private const val MAX_PAYMENT_WORKERS = 32
         val logger: Logger = LoggerFactory.getLogger(OrderPayer::class.java)
     }
 
@@ -53,7 +54,7 @@ class OrderPayer {
             )
         }
         val workersAmount = ceil(accountThroughput * processingTimeMs / 1_000 * capacityFactor)
-            .toInt().coerceAtLeast(1)
+            .toInt().coerceIn(1, MAX_PAYMENT_WORKERS)
         val queueCapacity = ceil(accountThroughput).toInt().coerceAtLeast(1)
 
         val executor = ThreadPoolExecutor(

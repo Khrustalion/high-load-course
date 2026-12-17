@@ -63,6 +63,7 @@ class PaymentAccountsConfig {
                     paymentProviderHostPort,
                     token,
                     meterRegistry,
+                    javaClient,
                 )
             }
     }
