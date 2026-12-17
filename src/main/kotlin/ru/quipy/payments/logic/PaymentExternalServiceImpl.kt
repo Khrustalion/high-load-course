@@ -30,7 +30,8 @@ class PaymentExternalSystemAdapterImpl(
 
     companion object {
         private const val MAX_PAYMENT_ATTEMPTS = 3
-        private const val PAYMENT_ATTEMPT_TIMEOUT_MS = 1500L
+        private const val MIN_ATTEMPT_TIMEOUT_MS = 1500L
+        private const val ATTEMPT_TIMEOUT_FACTOR = 1.25
         private const val TEMPORARY_ERROR_MESSAGE = "Temporary error"
 
         val logger = LoggerFactory.getLogger(PaymentExternalSystemAdapter::class.java)
@@ -42,6 +43,8 @@ class PaymentExternalSystemAdapterImpl(
     private val serviceName = properties.serviceName
     private val accountName = properties.accountName
     private val requestAverageProcessingTime = properties.averageProcessingTime
+    private val accountAttemptTimeoutMs = (requestAverageProcessingTime.toMillis() * ATTEMPT_TIMEOUT_FACTOR)
+        .toLong().coerceAtLeast(MIN_ATTEMPT_TIMEOUT_MS)
     private val rateLimitPerSec = properties.rateLimitPerSec
     private val parallelRequests = properties.parallelRequests
 
@@ -56,7 +59,10 @@ class PaymentExternalSystemAdapterImpl(
         .publishPercentiles(0.5, 0.7, 0.8, 0.85, 0.9, 0.99)
         .register(meterRegistry)
     private val inFlightRequests = Semaphore(parallelRequests, true)
-    private val client = OkHttpClient.Builder().retryOnConnectionFailure(false).build()
+    private val client = OkHttpClient.Builder()
+        .retryOnConnectionFailure(false)
+        .readTimeout(accountAttemptTimeoutMs, TimeUnit.MILLISECONDS)
+        .build()
 
     override fun performPaymentAsync(paymentId: UUID, amount: Int, paymentStartedAt: Long, deadline: Long) {
         repeat(MAX_PAYMENT_ATTEMPTS) { attempt ->
@@ -102,7 +108,7 @@ class PaymentExternalSystemAdapterImpl(
             if (remainingMs <= 0) {
                 throw SocketTimeoutException("Payment deadline exceeded")
             }
-            val attemptTimeoutMs = minOf(PAYMENT_ATTEMPT_TIMEOUT_MS, remainingMs)
+            val attemptTimeoutMs = minOf(accountAttemptTimeoutMs, remainingMs)
             val request = Request.Builder().run {
                 url("http://$paymentProviderHostPort/external/process?serviceName=$serviceName&token=$token&accountName=$accountName&transactionId=$transactionId&paymentId=$paymentId&amount=$amount&timeout=${Duration.ofMillis(attemptTimeoutMs)}")
                 post(emptyBody)
