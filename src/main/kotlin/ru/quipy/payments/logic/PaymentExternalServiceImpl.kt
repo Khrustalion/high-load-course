@@ -156,14 +156,13 @@ class PaymentExternalSystemAdapterImpl(
         }
     }
 
-    private fun parseResponse(response: HttpResponse<String>): ExternalSysResponse {
-        val status = response.statusCode()
-        logger.debug("[{}] Payment response: {} via {}", accountName, status, response.version())
-        if (status == 408) throw HttpTimeoutException("Payment provider returned HTTP 408")
-        if (status == 429) throw RateLimitException()
-        if (status !in 200..299) throw IOException("Payment provider returned HTTP $status")
-        return mapper.readValue(response.body(), ExternalSysResponse::class.java)
-    }
+    private fun parseResponse(response: HttpResponse<String>): ExternalSysResponse =
+        when (val status = response.statusCode()) {
+            in 200..299 -> mapper.readValue(response.body(), ExternalSysResponse::class.java)
+            408 -> throw HttpTimeoutException("Payment provider returned HTTP 408")
+            429 -> throw RateLimitException()
+            else -> throw IOException("Payment provider returned HTTP $status")
+        }
 
     override fun price() = properties.price
 
