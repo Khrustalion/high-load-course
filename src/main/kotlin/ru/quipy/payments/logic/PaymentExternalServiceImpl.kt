@@ -109,7 +109,7 @@ class PaymentExternalSystemAdapterImpl(
             val attemptTimeout = Duration.ofMillis(minOf(accountAttemptTimeoutMs, remainingMs))
             val request = HttpRequest.newBuilder()
                 .uri(URI.create("http://$paymentProviderHostPort/external/process?serviceName=$serviceName&token=$token&accountName=$accountName&transactionId=$transactionId&paymentId=$paymentId&amount=$amount&timeout=$attemptTimeout"))
-                .version(HttpClient.Version.HTTP_1_1)
+                .version(HttpClient.Version.HTTP_2)
                 .timeout(attemptTimeout)
                 .POST(HttpRequest.BodyPublishers.noBody())
                 .build()
@@ -160,6 +160,7 @@ class PaymentExternalSystemAdapterImpl(
     }
 
     private fun parseResponse(response: HttpResponse<String>): ExternalSysResponse {
+        logger.debug("[{}] Payment response: {} via {}", accountName, response.statusCode(), response.version())
         if (response.statusCode() == 408) throw HttpTimeoutException("Payment provider returned HTTP 408")
         if (response.statusCode() !in 200..299) throw IOException("Payment provider returned HTTP ${response.statusCode()}")
         return mapper.readValue(response.body(), ExternalSysResponse::class.java)
