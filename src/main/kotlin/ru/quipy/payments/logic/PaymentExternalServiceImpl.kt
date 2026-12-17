@@ -122,14 +122,11 @@ class PaymentExternalSystemAdapterImpl(
 
         result.handleAsync({ body, failure ->
             val error = (failure as? CompletionException)?.cause ?: failure
-            val httpTimeout = submissionLogged && error is HttpTimeoutException
+            val httpTimeout = error is HttpTimeoutException
             val reason = if (httpTimeout || error is SocketTimeoutException) {
                 "Request timeout."
             } else {
                 error?.message ?: body?.message
-            }
-            if (error != null) {
-                logger.error("[$accountName] Payment failed for txId: $transactionId, payment: $paymentId", error)
             }
 
             if (!submissionLogged) {
@@ -141,15 +138,10 @@ class PaymentExternalSystemAdapterImpl(
                 it.logProcessing(body?.result == true, now(), transactionId, reason = reason)
             }
 
-            val retryDelayMs = when {
-                error is RateLimitException -> rateWindow.toMillis()
-                httpTimeout || (body?.result == false && body.message == TEMPORARY_ERROR_MESSAGE) -> 0L
-                else -> return@handleAsync
-            }
-            if (attempt < MAX_PAYMENT_ATTEMPTS && deadline - now() > retryDelayMs + requestAverageProcessingTime.toMillis()) {
-                CompletableFuture.delayedExecutor(retryDelayMs, TimeUnit.MILLISECONDS, appExecutor).execute {
-                    performPaymentAttempt(paymentId, amount, paymentStartedAt, deadline, attempt + 1)
-                }
+            val shouldRetry = error is RateLimitException || httpTimeout ||
+                (body?.result == false && body.message == TEMPORARY_ERROR_MESSAGE)
+            if (shouldRetry && attempt < MAX_PAYMENT_ATTEMPTS && deadline - now() > requestAverageProcessingTime.toMillis()) {
+                performPaymentAttempt(paymentId, amount, paymentStartedAt, deadline, attempt + 1)
             }
         }, appExecutor).exceptionally { error ->
             logger.error("[$accountName] Failed to handle payment $paymentId", error)
