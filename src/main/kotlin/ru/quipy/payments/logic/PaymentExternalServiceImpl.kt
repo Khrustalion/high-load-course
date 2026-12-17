@@ -5,6 +5,7 @@ import com.fasterxml.jackson.module.kotlin.registerKotlinModule
 import io.micrometer.core.instrument.MeterRegistry
 import io.micrometer.core.instrument.Timer
 import org.slf4j.LoggerFactory
+import ru.quipy.OnlineShopApplication.Companion.appExecutor
 import ru.quipy.common.utils.SlidingWindowRateLimiter
 import ru.quipy.core.EventSourcingService
 import ru.quipy.payments.api.PaymentAggregate
@@ -17,8 +18,11 @@ import java.net.http.HttpResponse
 import java.net.http.HttpTimeoutException
 import java.time.Duration
 import java.util.*
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.CompletionException
 import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 
 
 // Advice: always treat time as a Duration
@@ -63,23 +67,17 @@ class PaymentExternalSystemAdapterImpl(
     private val inFlightRequests = Semaphore(parallelRequests, true)
 
     override fun performPaymentAsync(paymentId: UUID, amount: Int, paymentStartedAt: Long, deadline: Long) {
-        repeat(MAX_PAYMENT_ATTEMPTS) { attempt ->
-            val shouldRetry = performPaymentAttempt(paymentId, amount, paymentStartedAt, deadline, isRetry = attempt > 0)
-            if (!shouldRetry) return
-            if (deadline - now() <= requestAverageProcessingTime.toMillis()) return
-        }
+        performPaymentAttempt(paymentId, amount, paymentStartedAt, deadline, attempt = 1)
     }
 
-    private fun performPaymentAttempt(paymentId: UUID, amount: Int, paymentStartedAt: Long, deadline: Long, isRetry: Boolean): Boolean {
+    private fun performPaymentAttempt(paymentId: UUID, amount: Int, paymentStartedAt: Long, deadline: Long, attempt: Int) {
         logger.warn("[$accountName] Submitting payment request for payment $paymentId")
 
         val transactionId = UUID.randomUUID()
         var submissionLogged = false
-        var interrupted = false
         var slotAcquired = false
-        var httpInProgress = false
 
-        try {
+        val result = try {
             val windowWaitMs = deadline - now() - requestAverageProcessingTime.toMillis()
             if (windowWaitMs <= 0 || !inFlightRequests.tryAcquire(windowWaitMs, TimeUnit.MILLISECONDS)) {
                 throw SocketTimeoutException("Payment deadline exceeded while waiting for account window")
@@ -114,48 +112,51 @@ class PaymentExternalSystemAdapterImpl(
                 .POST(HttpRequest.BodyPublishers.noBody())
                 .build()
 
-            if (isRetry) httpRetries.increment()
-            httpInProgress = true
-            val body = httpDuration.recordCallable {
-                parseResponse(client.send(request, HttpResponse.BodyHandlers.ofString()))
-            } ?: return false
-            httpInProgress = false
-
-            logger.warn("[$accountName] Payment processed for txId: $transactionId, payment: $paymentId, succeeded: ${body.result}, message: ${body.message}")
-
-            // Здесь мы обновляем состояние оплаты в зависимости от результата в базе данных оплат.
-            // Это требуется сделать ВО ВСЕХ ИСХОДАХ (успешная оплата / неуспешная / ошибочная ситуация)
-            paymentESService.update(paymentId) {
-                it.logProcessing(body.result, now(), transactionId, reason = body.message)
-            }
-            return !body.result && body.message == TEMPORARY_ERROR_MESSAGE
+            val timer = Timer.start()
+            val call = client.sendAsync(request, HttpResponse.BodyHandlers.ofString())
+            if (attempt > 1) httpRetries.increment()
+            // Таймаут ставим на копию, чтобы можно было отменить исходный HTTP-вызов.
+            call.copy()
+                .orTimeout(attemptTimeout.toMillis(), TimeUnit.MILLISECONDS)
+                .whenComplete { _, error ->
+                    if (error is TimeoutException) call.cancel(true)
+                    inFlightRequests.release()
+                }
+                .thenApply(::parseResponse)
+                .whenComplete { _, _ -> timer.stop(httpDuration) }
         } catch (e: Exception) {
-            interrupted = e is InterruptedException || Thread.currentThread().isInterrupted
+            if (slotAcquired) inFlightRequests.release()
+            if (e is InterruptedException) Thread.currentThread().interrupt()
+            CompletableFuture.failedFuture<ExternalSysResponse>(e)
+        }
+
+        result.handleAsync({ body, failure ->
+            val error = (failure as? CompletionException)?.cause ?: failure
+            val httpTimeout = submissionLogged && (error is HttpTimeoutException || error is TimeoutException)
+            val reason = if (httpTimeout || error is SocketTimeoutException) {
+                "Request timeout."
+            } else {
+                error?.message ?: body?.message
+            }
+            if (error != null) {
+                logger.error("[$accountName] Payment failed for txId: $transactionId, payment: $paymentId", error)
+            }
+
             if (!submissionLogged) {
                 paymentESService.update(paymentId) {
                     it.logSubmission(success = false, transactionId, now(), Duration.ofMillis(now() - paymentStartedAt))
                 }
             }
-            when (e) {
-                is SocketTimeoutException, is HttpTimeoutException -> {
-                    logger.error("[$accountName] Payment timeout for txId: $transactionId, payment: $paymentId", e)
-                    paymentESService.update(paymentId) {
-                        it.logProcessing(false, now(), transactionId, reason = "Request timeout.")
-                    }
-                }
-
-                else -> {
-                    logger.error("[$accountName] Payment failed for txId: $transactionId, payment: $paymentId", e)
-
-                    paymentESService.update(paymentId) {
-                        it.logProcessing(false, now(), transactionId, reason = e.message)
-                    }
-                }
+            paymentESService.update(paymentId) {
+                it.logProcessing(body?.result == true, now(), transactionId, reason = reason)
             }
-            return httpInProgress && e is HttpTimeoutException && !interrupted
-        } finally {
-            if (slotAcquired) inFlightRequests.release()
-            if (interrupted) Thread.currentThread().interrupt()
+
+            val shouldRetry = httpTimeout || (body?.result == false && body.message == TEMPORARY_ERROR_MESSAGE)
+            if (shouldRetry && attempt < MAX_PAYMENT_ATTEMPTS && deadline - now() > requestAverageProcessingTime.toMillis()) {
+                performPaymentAttempt(paymentId, amount, paymentStartedAt, deadline, attempt + 1)
+            }
+        }, appExecutor).exceptionally { error ->
+            logger.error("[$accountName] Failed to handle payment $paymentId", error)
         }
     }
 
