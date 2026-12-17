@@ -51,8 +51,10 @@ class PaymentExternalSystemAdapterImpl(
     private val rateLimitPerSec = properties.rateLimitPerSec
     private val parallelRequests = properties.parallelRequests
 
-    private val rateWindow = Duration.ofSeconds(1)
-    private val rateLimiter = SlidingWindowRateLimiter(rateLimitPerSec.toLong(), rateWindow)
+    private val rateLimiter = SlidingWindowRateLimiter(
+        rateLimitPerSec.toLong(),
+        Duration.ofSeconds(1)
+    )
     private val rateLimitWait = meterRegistry.timer("payment.rate.limit.wait", "account", accountName)
     private val httpRetries = meterRegistry.counter("payment.http.retries", "service", serviceName, "account", accountName)
     private val httpDuration = Timer.builder("payment.http.duration")
