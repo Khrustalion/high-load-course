@@ -37,8 +37,6 @@ class PaymentExternalSystemAdapterImpl(
 
     companion object {
         private const val MAX_PAYMENT_ATTEMPTS = 3
-        private const val MIN_ATTEMPT_TIMEOUT_MS = 1500L
-        private const val ATTEMPT_TIMEOUT_FACTOR = 1.25
         private const val TEMPORARY_ERROR_MESSAGE = "Temporary error"
 
         val logger = LoggerFactory.getLogger(PaymentExternalSystemAdapter::class.java)
@@ -46,18 +44,16 @@ class PaymentExternalSystemAdapterImpl(
         val mapper = ObjectMapper().registerKotlinModule()
     }
 
+    private class RateLimitException : IOException("Payment provider returned HTTP 429")
+
     private val serviceName = properties.serviceName
     private val accountName = properties.accountName
     private val requestAverageProcessingTime = properties.averageProcessingTime
-    private val accountAttemptTimeoutMs = (requestAverageProcessingTime.toMillis() * ATTEMPT_TIMEOUT_FACTOR)
-        .toLong().coerceAtLeast(MIN_ATTEMPT_TIMEOUT_MS)
     private val rateLimitPerSec = properties.rateLimitPerSec
     private val parallelRequests = properties.parallelRequests
 
-    private val rateLimiter = SlidingWindowRateLimiter(
-        rateLimitPerSec.toLong(),
-        Duration.ofSeconds(1)
-    )
+    private val rateWindow = Duration.ofSeconds(1)
+    private val rateLimiter = SlidingWindowRateLimiter(rateLimitPerSec.toLong(), rateWindow)
     private val rateLimitWait = meterRegistry.timer("payment.rate.limit.wait", "account", accountName)
     private val httpRetries = meterRegistry.counter("payment.http.retries", "service", serviceName, "account", accountName)
     private val httpDuration = Timer.builder("payment.http.duration")
@@ -104,7 +100,7 @@ class PaymentExternalSystemAdapterImpl(
             if (remainingMs <= 0) {
                 throw SocketTimeoutException("Payment deadline exceeded")
             }
-            val attemptTimeout = Duration.ofMillis(minOf(accountAttemptTimeoutMs, remainingMs))
+            val attemptTimeout = Duration.ofMillis(remainingMs)
             val request = HttpRequest.newBuilder()
                 .uri(URI.create("http://$paymentProviderHostPort/external/process?serviceName=$serviceName&token=$token&accountName=$accountName&transactionId=$transactionId&paymentId=$paymentId&amount=$amount&timeout=$attemptTimeout"))
                 .version(HttpClient.Version.HTTP_2)
@@ -151,9 +147,15 @@ class PaymentExternalSystemAdapterImpl(
                 it.logProcessing(body?.result == true, now(), transactionId, reason = reason)
             }
 
-            val shouldRetry = httpTimeout || (body?.result == false && body.message == TEMPORARY_ERROR_MESSAGE)
-            if (shouldRetry && attempt < MAX_PAYMENT_ATTEMPTS && deadline - now() > requestAverageProcessingTime.toMillis()) {
-                performPaymentAttempt(paymentId, amount, paymentStartedAt, deadline, attempt + 1)
+            val retryDelayMs = when {
+                error is RateLimitException -> rateWindow.toMillis()
+                httpTimeout || (body?.result == false && body.message == TEMPORARY_ERROR_MESSAGE) -> 0L
+                else -> return@handleAsync
+            }
+            if (attempt < MAX_PAYMENT_ATTEMPTS && deadline - now() > retryDelayMs + requestAverageProcessingTime.toMillis()) {
+                CompletableFuture.delayedExecutor(retryDelayMs, TimeUnit.MILLISECONDS, appExecutor).execute {
+                    performPaymentAttempt(paymentId, amount, paymentStartedAt, deadline, attempt + 1)
+                }
             }
         }, appExecutor).exceptionally { error ->
             logger.error("[$accountName] Failed to handle payment $paymentId", error)
@@ -163,6 +165,7 @@ class PaymentExternalSystemAdapterImpl(
     private fun parseResponse(response: HttpResponse<String>): ExternalSysResponse {
         logger.debug("[{}] Payment response: {} via {}", accountName, response.statusCode(), response.version())
         if (response.statusCode() == 408) throw HttpTimeoutException("Payment provider returned HTTP 408")
+        if (response.statusCode() == 429) throw RateLimitException()
         if (response.statusCode() !in 200..299) throw IOException("Payment provider returned HTTP ${response.statusCode()}")
         return mapper.readValue(response.body(), ExternalSysResponse::class.java)
     }
